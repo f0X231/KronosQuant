@@ -1,0 +1,15 @@
+# FastAPI inference server
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.9.0
+python-dotenv>=1.0.1
+
+# Kronos core & ML dependencies (from shiyu-coder/Kronos)
+torch>=2.0.0
+numpy>=1.26.0
+pandas==2.2.2
+einops==0.8.1
+huggingface_hub==0.33.1
+safetensors==0.6.2
+tqdm==4.67.1
+matplotlib==3.9.3
