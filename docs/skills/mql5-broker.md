@@ -1,124 +1,209 @@
-# Skill: MQL5 Multi-Broker Compatibility (Exness & XM)
+# Skill: MQL5 Multi-Broker Production Patterns (Exness & XM)
 
 Read this entire file **before** creating or modifying any code in `mql5/`.
 
 ## 1. Core Rules
 
-1. **Never hardcode symbol names.** Always use `_Symbol` (or `Symbol()`). Exness and XM use account-specific suffixes/prefixes (e.g., `XAUUSDm`, `XAUUSDc`, `EURUSD#`, `EURUSDmicro`).
-2. **Always auto-detect `OrderFillingMode`.** Sending an unsupported filling mode causes `TRADE_RETCODE_INVALID_FILL` (Error `10030`).
-3. **Never hardcode `Digits`, `Point`, `ContractSize`, or lot step/limits.** Query broker specifications dynamically via `SymbolInfoInteger` / `SymbolInfoDouble`.
-4. **Normalize every price and volume** before calling `OrderSend` / `CTrade`.
-5. **Fail safe on `WebRequest` errors.** Any HTTP error, timeout, or malformed JSON response must resolve to `HOLD` (no trade executed).
-6. **Follow the strict JSON contract** in [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md) (`symbol`, `timeframe`, `candles[]` -> `action`, `sl`, `tp`, `confidence`).
+1. **Never hardcode symbol names.** Always use `_Symbol`. Exness and XM use account-specific suffixes (e.g., `XAUUSDm`, `XAUUSDc`, `EURUSD#`, `EURUSDmicro`).
+2. **Always auto-detect `OrderFillingMode`** via `GetFillingMode(_Symbol)` to prevent `TRADE_RETCODE_INVALID_FILL` (Error `10030`).
+3. **Always calculate and normalize lot size dynamically** via `NormalizeLot()` using broker `SYMBOL_VOLUME_STEP`, `SYMBOL_VOLUME_MIN`, `SYMBOL_VOLUME_MAX`, `SYMBOL_TRADE_TICK_VALUE`, and `SYMBOL_TRADE_TICK_SIZE`.
+4. **Always validate SL/TP against `SYMBOL_TRADE_STOPS_LEVEL`** before sending any order to prevent `Invalid stops` (Error `10016`).
+5. **Enforce `OnNewBar` + `MagicNumber` idempotency** and **`3000 ms` `WebRequest` timeout** with fail-safe `HOLD` (see [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md)).
+6. **Never call long `Sleep()`** on the main EA thread.
 
-## 2. Dynamic Symbol Usage (`_Symbol`)
+## 2. Dynamic Filling Mode (`GetFillingMode`) — Prevent Error 10030
 
-- Always pass `_Symbol` in:
-  - JSON request `"symbol"` field
-  - `CopyRates(_Symbol, _Period, 1, lookback, rates)`
-  - `SymbolInfoDouble(_Symbol, ...)` / `SymbolInfoInteger(_Symbol, ...)`
-  - Order execution (`trade.Buy(...)`, `trade.Sell(...)`)
-- If normalizing symbol names for logging, never mutate the value sent to broker trade calls.
-
-## 3. Auto-Detecting `OrderFillingMode` (Prevent Error 10030)
-
-Exness and XM differ across account types (Standard, Zero, Raw, Ultra Low, Micro) regarding supported filling modes (`FOK`, `IOC`, `RETURN`). Query `SYMBOL_FILLING_MODE` bitflags dynamically:
+Exness and XM expose different filling modes across Standard, Zero, Raw, Ultra Low, and Micro accounts. Check the `SYMBOL_FILLING_MODE` bitmask directly:
 
 ```mql5
-ENUM_ORDER_TYPE_FILLING ResolveFillingMode(const string symbol)
+ENUM_ORDER_TYPE_FILLING GetFillingMode(const string symbol)
 {
-   long filling_flags = SymbolInfoInteger(symbol, SYMBOL_FILLING_MODE);
+   long filling_mask = SymbolInfoInteger(symbol, SYMBOL_FILLING_MODE);
 
-   if((filling_flags & SYMBOL_FILLING_FOK) == SYMBOL_FILLING_FOK)
+   // Bitmask check: prefer FOK, then IOC, fallback to RETURN
+   if((filling_mask & SYMBOL_FILLING_FOK) == SYMBOL_FILLING_FOK)
       return ORDER_FILLING_FOK;
 
-   if((filling_flags & SYMBOL_FILLING_IOC) == SYMBOL_FILLING_IOC)
+   if((filling_mask & SYMBOL_FILLING_IOC) == SYMBOL_FILLING_IOC)
       return ORDER_FILLING_IOC;
 
    return ORDER_FILLING_RETURN;
 }
 ```
 
-Apply it to `CTrade` before sending any order (or on `OnInit()` and re-check on error):
+Usage with `CTrade`:
 
 ```mql5
 #include <Trade/Trade.mqh>
 
 CTrade trade;
-trade.SetTypeFilling(ResolveFillingMode(_Symbol));
-// Or let CTrade query dynamically on each request:
-// trade.SetTypeFillingBySymbol(_Symbol);
+trade.SetExpertMagicNumber(InpMagicNumber);
+trade.SetTypeFilling(GetFillingMode(_Symbol));
 ```
 
-> Note: Check `SYMBOL_TRADE_EXECUTION_MODE` as well if implementing fallback retry logic, and always inspect `trade.ResultRetcode()`.
+## 3. Dynamic Lot Sizing & Normalization (`NormalizeLot`)
 
-## 4. Dynamic Contract Size, Digits, Volume & Stops Level
+Calculates lot size from account risk percentage (`risk_pct`, e.g., `1.0` = 1% risk) and stop-loss distance in price units (`sl_distance_price`), then snaps and clamps to the broker's exact step/min/max rules:
 
 ```mql5
-struct SymbolSpecs
+int GetVolumeDigits(const double vol_step)
 {
-   int    digits;
-   double point;
-   double contract_size;
-   double tick_value;
-   double tick_size;
-   double vol_min;
-   double vol_max;
-   double vol_step;
-   long   stops_level;
-};
-
-bool LoadSymbolSpecs(const string symbol, SymbolSpecs &specs)
-{
-   if(!SymbolInfoInteger(symbol, SYMBOL_DIGITS, specs.digits)) return false;
-   if(!SymbolInfoDouble(symbol, SYMBOL_POINT, specs.point)) return false;
-   if(!SymbolInfoDouble(symbol, SYMBOL_TRADE_CONTRACT_SIZE, specs.contract_size)) return false;
-   if(!SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_VALUE, specs.tick_value)) return false;
-   if(!SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE, specs.tick_size)) return false;
-   if(!SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN, specs.vol_min)) return false;
-   if(!SymbolInfoDouble(symbol, SYMBOL_VOLUME_MAX, specs.vol_max)) return false;
-   if(!SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP, specs.vol_step)) return false;
-   if(!SymbolInfoInteger(symbol, SYMBOL_TRADE_STOPS_LEVEL, specs.stops_level)) return false;
-   return true;
+   int digits = 0;
+   double step = vol_step;
+   while(step < 1.0 && digits < 8)
+   {
+      step *= 10.0;
+      digits++;
+   }
+   return digits;
 }
 
-double NormalizePrice(const string symbol, const double price)
+double NormalizeLot(const string symbol, const double risk_pct, const double sl_distance_price)
 {
-   int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
-   return NormalizeDouble(price, digits);
-}
+   double vol_min   = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN);
+   double vol_max   = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MAX);
+   double vol_step  = SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP);
+   double tick_val  = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_VALUE);
+   double tick_size = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE);
 
-double NormalizeVolume(const string symbol, double volume)
-{
-   double vol_min  = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN);
-   double vol_max  = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MAX);
-   double vol_step = SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP);
+   if(vol_step <= 0.0 || tick_val <= 0.0 || tick_size <= 0.0 || sl_distance_price <= 0.0)
+      return vol_min;
 
-   if(vol_step <= 0.0) return vol_min;
+   double balance     = AccountInfoDouble(ACCOUNT_BALANCE);
+   double risk_money  = balance * (risk_pct / 100.0);
+   double loss_per_lot = (sl_distance_price / tick_size) * tick_val;
 
-   volume = MathFloor(volume / vol_step) * vol_step;
-   volume = MathMax(vol_min, MathMin(vol_max, volume));
-   return NormalizeDouble(volume, 2); // Refine decimals from vol_step if needed
+   if(loss_per_lot <= 0.0)
+      return vol_min;
+
+   double raw_lot = risk_money / loss_per_lot;
+
+   // Round DOWN to nearest volume step so we never exceed target risk
+   double stepped_lot = MathFloor(raw_lot / vol_step) * vol_step;
+   double clamped_lot = MathMax(vol_min, MathMin(vol_max, stepped_lot));
+
+   return NormalizeDouble(clamped_lot, GetVolumeDigits(vol_step));
 }
 ```
 
-### Gold / Indices / Micro Account Caveats
-- On **Exness**, gold may be 2 or 3 digits (`XAUUSDm`).
-- On **XM**, micro accounts may have smaller `SYMBOL_TRADE_CONTRACT_SIZE` (e.g., 1,000 vs 100,000 for FX).
-- Always validate that `sl` and `tp` respect `SYMBOL_TRADE_STOPS_LEVEL * _Point` before calling `OrderSend`.
+### Broker-Specific Notes
+- **Exness**: Gold (`XAUUSDm`) may use 2 or 3 digits; `tick_size`/`tick_value` handle this automatically.
+- **XM**: Micro accounts use smaller `SYMBOL_TRADE_CONTRACT_SIZE` (e.g., 1,000 vs 100,000 for FX); using `tick_value`/`tick_size` stays accurate across both Standard and Micro accounts.
 
-## 5. `WebRequest` Configuration & Pattern
+## 4. Stops Level Validation — Prevent Error 10016 (`Invalid stops`)
+
+Brokers reject orders if `SL` or `TP` is closer to the live execution price than `SYMBOL_TRADE_STOPS_LEVEL * _Point`:
+
+```mql5
+bool ValidateAndNormalizeStops(
+   const string symbol,
+   const ENUM_ORDER_TYPE order_type,
+   const double entry_price,
+   double &sl,
+   double &tp
+)
+{
+   int    digits      = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+   double point       = SymbolInfoDouble(symbol, SYMBOL_POINT);
+   long   stops_level = SymbolInfoInteger(symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   double min_dist    = stops_level * point;
+
+   if(point <= 0.0)
+      return false;
+
+   // Ensure SL/TP are normalized to symbol digits
+   if(sl > 0.0) sl = NormalizeDouble(sl, digits);
+   if(tp > 0.0) tp = NormalizeDouble(tp, digits);
+
+   if(order_type == ORDER_TYPE_BUY)
+   {
+      if(sl > 0.0 && (entry_price - sl) < min_dist)
+      {
+         PrintFormat("[BrokerAdapter] BUY SL too close (dist=%.5f < min=%.5f) for %s",
+                     entry_price - sl, min_dist, symbol);
+         return false;
+      }
+      if(tp > 0.0 && (tp - entry_price) < min_dist)
+      {
+         PrintFormat("[BrokerAdapter] BUY TP too close (dist=%.5f < min=%.5f) for %s",
+                     tp - entry_price, min_dist, symbol);
+         return false;
+      }
+   }
+   else if(order_type == ORDER_TYPE_SELL)
+   {
+      if(sl > 0.0 && (sl - entry_price) < min_dist)
+      {
+         PrintFormat("[BrokerAdapter] SELL SL too close (dist=%.5f < min=%.5f) for %s",
+                     sl - entry_price, min_dist, symbol);
+         return false;
+      }
+      if(tp > 0.0 && (entry_price - tp) < min_dist)
+      {
+         PrintFormat("[BrokerAdapter] SELL TP too close (dist=%.5f < min=%.5f) for %s",
+                     entry_price - tp, min_dist, symbol);
+         return false;
+      }
+   }
+   else
+   {
+      return false;
+   }
+
+   return true;
+}
+```
+
+> Use `SymbolInfoDouble(_Symbol, SYMBOL_ASK)` as `entry_price` for `BUY`, and `SymbolInfoDouble(_Symbol, SYMBOL_BID)` for `SELL`. Remember that for `BUY`, SL is validated against **Bid** and for `SELL`, SL is validated against **Ask** on some strict brokers — consider adding a small buffer (e.g., spread) if Error `10016` occurs during volatile spreads.
+
+## 5. `OnNewBar` & `MagicNumber` Idempotency Pattern
+
+```mql5
+bool IsNewBar(const string symbol, const ENUM_TIMEFRAMES timeframe)
+{
+   static datetime last_bar_time = 0;
+   datetime current_bar_time = iTime(symbol, timeframe, 0);
+
+   if(current_bar_time == 0)
+      return false;
+
+   if(current_bar_time != last_bar_time)
+   {
+      last_bar_time = current_bar_time;
+      return true;
+   }
+   return false;
+}
+
+int CountOpenPositions(const string symbol, const ulong magic_number)
+{
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) == symbol &&
+         (ulong)PositionGetInteger(POSITION_MAGIC) == magic_number)
+      {
+         count++;
+      }
+   }
+   return count;
+}
+```
+
+## 6. `WebRequest` Configuration & Safe Pattern
 
 ### Manual MT5 Terminal Setup (Required)
 In MetaTrader 5:
-1. Go to **Tools -> Options -> Expert Advisors**.
-2. Check **Allow WebRequest for listed URL**.
-3. Add: `http://127.0.0.1:8000` (exact scheme, host, and port).
+1. **Tools -> Options -> Expert Advisors**
+2. Enable **Allow WebRequest for listed URL**
+3. Add `http://127.0.0.1:8000`
 
-### Safe `WebRequest` Pattern
+### Safe POST Helper (`3000 ms` Timeout)
 
 ```mql5
-bool PostJson(const string url, const string json_body, string &response_body, const int timeout_ms = 10000)
+bool PostJson(const string url, const string json_body, string &response_body, const int timeout_ms = 3000)
 {
    char post_data[];
    char result_data[];
@@ -127,45 +212,40 @@ bool PostJson(const string url, const string json_body, string &response_body, c
 
    int data_len = StringToCharArray(json_body, post_data, 0, WHOLE_ARRAY, CP_UTF8);
    if(data_len > 0)
-      ArrayResize(post_data, data_len - 1); // Remove trailing null terminator
+      ArrayResize(post_data, data_len - 1); // Strip trailing null byte
 
    ResetLastError();
    int status = WebRequest("POST", url, headers, timeout_ms, post_data, result_data, result_headers);
 
    if(status == -1)
    {
-      int err = GetLastError();
-      PrintFormat("[ApiClient] WebRequest failed. Error=%d (check MT5 WebRequest URL whitelist for %s)", err, url);
+      PrintFormat("[ApiClient] WebRequest failed. Error=%d URL=%s -> Fail-safe HOLD", GetLastError(), url);
       return false;
    }
 
    response_body = CharArrayToString(result_data, 0, WHOLE_ARRAY, CP_UTF8);
-
    if(status != 200)
    {
-      PrintFormat("[ApiClient] Non-200 HTTP status=%d Body=%s", status, response_body);
+      PrintFormat("[ApiClient] Non-200 HTTP status=%d Body=%s -> Fail-safe HOLD", status, response_body);
       return false;
    }
-
    return true;
 }
 ```
 
-### Common `WebRequest` Error Codes
-- `4014` (`ERR_FUNCTION_NOT_ALLOWED`): Called from Strategy Tester or unauthorized context. Note: MT5 Strategy Tester does **not** allow `WebRequest`.
-- `4060` (`ERR_FUNCTION_NOT_CONFIRMED`): URL is not whitelisted in MT5 Options.
-- `5203` (`ERR_WEBREQUEST_REQUEST_FAILED`): FastAPI server is not running or connection refused/timed out.
+### Common Error Codes
+- `10016` (`TRADE_RETCODE_INVALID_STOPS`): SL/TP violates `SYMBOL_TRADE_STOPS_LEVEL`.
+- `10030` (`TRADE_RETCODE_INVALID_FILL`): Unsupported filling mode (use `GetFillingMode`).
+- `4014` (`ERR_FUNCTION_NOT_ALLOWED`): Called in Strategy Tester (MT5 disables `WebRequest` in Tester).
+- `4060` (`ERR_FUNCTION_NOT_CONFIRMED`): URL not whitelisted in MT5 Options.
+- `5203` (`ERR_WEBREQUEST_REQUEST_FAILED`): Server down, connection refused, or timed out (`> 3000 ms`).
 
-### Candle Ordering Reminder
-- `CopyRates(_Symbol, _Period, 1, lookback, rates)` skips index `0` (the still-forming candle).
-- Use `ArraySetAsSeries(rates, false)` so `rates[0]` is the **oldest** bar and `rates[n-1]` is the **newest closed** bar, matching `docs/ARCHITECTURE.md`.
-- Format timestamps as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+## 7. Verification Checklist (After Editing `mql5/`)
 
-## 6. Verification Checklist (After Editing `mql5/`)
-
-- [ ] No hardcoded symbol names anywhere (`_Symbol` used consistently).
-- [ ] Filling mode resolved dynamically (no hardcoded `ORDER_FILLING_FOK` or `ORDER_FILLING_IOC`).
-- [ ] `ContractSize`, `Digits`, `Point`, `VolumeMin/Max/Step`, and `StopsLevel` fetched dynamically.
-- [ ] Request JSON fields exactly match `docs/ARCHITECTURE.md`.
-- [ ] Response parser fails safe to `HOLD` on any error or missing field.
-- [ ] No trailing `\0` byte included in `WebRequest` POST body.
+- [ ] No hardcoded symbol names (`_Symbol` used everywhere).
+- [ ] `GetFillingMode(_Symbol)` checks `SYMBOL_FILLING_FOK` and `SYMBOL_FILLING_IOC` bitmasks.
+- [ ] `NormalizeLot()` uses `SYMBOL_VOLUME_STEP`, `SYMBOL_VOLUME_MIN`, and `SYMBOL_VOLUME_MAX`.
+- [ ] `ValidateAndNormalizeStops()` checks `SYMBOL_TRADE_STOPS_LEVEL` before sending SL/TP.
+- [ ] `OnNewBar` and `MagicNumber` position checks prevent duplicate orders.
+- [ ] `WebRequest` timeout is `3000 ms` and any error/low confidence (`< 0.65`) resolves to `HOLD`.
+- [ ] No long `Sleep()` blocking the main EA thread.
